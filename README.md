@@ -48,6 +48,12 @@ Celsius/Fahrenheit, time zone and the weather location.
 `tools/preview.sh` renders the screens on a computer with made-up data, to
 check layout changes without flashing.
 
+## Case
+
+`case/` has a 3D-printable, screwless desk case that tilts the screen back
+65°: OpenSCAD source, ready-to-print STLs and a quick fit-test piece. See
+[case/README.md](case/README.md).
+
 ## Notes
 
 - The Wi-Fi password is stored on the board unencrypted.
