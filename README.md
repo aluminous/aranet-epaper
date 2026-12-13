@@ -54,3 +54,8 @@ check layout changes without flashing.
 - Weather requests use HTTPS without checking the server certificate.
 - IO0 is both the BOOT button and the display's control strobe, so the display
   cannot be redrawn while that button is held.
+
+## Licence
+
+MIT, see [LICENSE](LICENSE). The board definition in `boards/` comes from
+[LilyGo-EPD47](https://github.com/Xinyuan-LilyGO/LilyGo-EPD47).
