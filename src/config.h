@@ -1,0 +1,34 @@
+#pragma once
+
+// One sample is stored per wake-up. 300 s x 576 bins = 48 hours.
+#define BIN_SECONDS 300
+#define HIST_BINS 576
+
+// How long to listen for an Aranet4 broadcast each wake-up before giving up.
+#define SCAN_TIMEOUT_MS 30000
+
+// Leave empty to use the first Aranet4 heard. Set to a lower-case address
+// such as "aa:bb:cc:dd:ee:ff" if more than one Aranet is in range.
+#define ARANET_ADDRESS ""
+
+// 0 = Celsius, 1 = Fahrenheit
+#define USE_FAHRENHEIT 0
+
+// The screen normally updates without flashing; ghosting builds up, so this
+// often it does a full flashing refresh instead. 0 = always full.
+#define FULL_REFRESH_MINUTES 60
+
+// On external power the board also wakes between samples, each time the
+// sensor has a new measurement, to refresh the current values.
+// The board has no charge-detect line, so "external power" means: a USB host
+// (computer) is connected, or the battery voltage is at charging level.
+#define POWERED_REFRESH 1
+#define POWERED_VOLTS 4.20f
+
+// --- Wi-Fi extras (only used once a network is set up from the menu) -------
+#define TIMEZONE "KST-9"                    // POSIX TZ string: Korea, UTC+9
+#define WEATHER_PLACE "Songpa-gu, Seoul"
+#define WEATHER_LAT "37.5145"
+#define WEATHER_LON "127.1059"
+#define WEATHER_MINUTES 30                  // default fetch interval (menu: 30, 60, 120)
+#define TIME_SYNC_HOURS 24                  // clock sync, on external power only
