@@ -16,7 +16,7 @@ extern "C" void epd_draw_image(Rect_t, uint8_t *, DrawMode_t) {}
 
 int main(int argc, char **argv)
 {
-    int samples = argc > 1 ? atoi(argv[1]) : HIST_BINS;
+    int samples = argc > 1 ? atoi(argv[1]) : 576;
     static History h;
     hist_reset(h);
     for (int i = 0; i < samples; i++) {

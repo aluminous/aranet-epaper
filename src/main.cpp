@@ -27,11 +27,11 @@
 #include "config.h"
 #include "epd_driver.h"
 #include "net.h"
+#include "store.h"
 #include "ui.h"
 
 static const int64_t SEC = 1000000LL;
-static const char *HIST_PATH = "/hist.bin";
-static const char *HIST_TMP = "/hist.tmp";
+static const char *HIST_DIR = "/littlefs/h";  // LittleFS is mounted at /littlefs
 
 // Settings changed from the menu; kept in flash (NVS), cached across sleep.
 struct Config {
@@ -149,22 +149,7 @@ static void history_load()
         Serial.println("LittleFS mount failed");
         return;
     }
-    File f = LittleFS.open(HIST_PATH, "r");
-    if (!f) return;
-    History tmp;
-    bool ok = f.size() == sizeof(tmp) && f.read((uint8_t *)&tmp, sizeof(tmp)) == sizeof(tmp) &&
-              tmp.magic == HIST_MAGIC && tmp.count <= HIST_BINS && tmp.head < HIST_BINS;
-    f.close();
-    if (ok) hist = tmp;
-}
-
-static void history_save()
-{
-    File f = LittleFS.open(HIST_TMP, "w");
-    if (!f) return;
-    bool ok = f.write((const uint8_t *)&hist, sizeof(hist)) == sizeof(hist);
-    f.close();
-    if (ok) LittleFS.rename(HIST_TMP, HIST_PATH);  // replaces the old file in one step
+    if (!store_load(HIST_DIR, hist)) Serial.println("History folder unusable");
 }
 
 // When the next sample is due: BIN_SECONDS after this wake-up began. When the
@@ -448,8 +433,8 @@ static void build_info(float volts)
     snprintf(lines[n++], sizeof lines[0], "Firmware built: %s %s", __DATE__, __TIME__);
     snprintf(lines[n++], sizeof lines[0], "Board: LilyGo T5 4.7\" (ESP32-S3)");
     snprintf(lines[n++], sizeof lines[0], "ESP-IDF: %s", ESP.getSdkVersion());
-    snprintf(lines[n++], sizeof lines[0], "Samples stored: %u of %u (one per %d min)", hist.count, HIST_BINS,
-             BIN_SECONDS / 60);
+    snprintf(lines[n++], sizeof lines[0], "Samples stored: %u of %u (%d days, one per %d min)", hist.count, HIST_BINS,
+             HIST_DAYS, BIN_SECONDS / 60);
     snprintf(lines[n++], sizeof lines[0], "Board battery: %.2f V", volts);
     snprintf(lines[n++], sizeof lines[0], "Sensor battery: %u%%", rtc_sensor_battery);
     snprintf(lines[n++], sizeof lines[0], "Wi-Fi address: %s", WiFi.macAddress().c_str());
@@ -638,13 +623,11 @@ void setup()
         if (mode == SAMPLE) {
             rtc_misses = ok ? 0 : rtc_misses + 1;
             rtc_next_sample_us = next_sample_time(ok ? &r : nullptr);
-            hist_append(hist, ok ? &r : nullptr);
-            history_save();
+            if (!store_append(hist, ok ? &r : nullptr)) Serial.println("History write failed");
             st.have_reading = ok;
             st.misses = rtc_misses;
         } else if (ok) {
-            hist_replace_last(hist, r);
-            history_save();
+            store_replace_last(hist, r);
             if (!st.have_reading) { st.have_reading = true; rtc_misses = 0; }
         }
         st.sensor_battery = rtc_sensor_battery;

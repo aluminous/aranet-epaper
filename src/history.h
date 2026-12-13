@@ -12,12 +12,11 @@ struct Reading {
     uint16_t ago;       // seconds since the sensor's last measurement
 };
 
-#define HIST_MAGIC 0x41524E31u  // "ARN1"
 #define CO2_MISSING 0           // co2 == 0 marks a bin with no reading
 
-// Ring buffer, one slot per BIN_SECONDS.
+// The newest HIST_BINS samples, one slot per BIN_SECONDS, as a ring. This is
+// the in-memory copy; store.h keeps it on flash.
 struct History {
-    uint32_t magic;
     uint16_t count;  // valid slots, up to HIST_BINS
     uint16_t head;   // next slot to write
     uint16_t co2[HIST_BINS];
@@ -27,19 +26,24 @@ struct History {
 
 static inline void hist_reset(History &h)
 {
-    h.magic = HIST_MAGIC;
     h.count = 0;
     h.head = 0;
+}
+
+static inline void hist_put(History &h, uint16_t co2, int16_t temp20, uint8_t hum)
+{
+    h.co2[h.head] = co2;
+    h.temp20[h.head] = temp20;
+    h.hum[h.head] = hum;
+    h.head = (h.head + 1) % HIST_BINS;
+    if (h.count < HIST_BINS) h.count++;
 }
 
 // r == nullptr stores a gap.
 static inline void hist_append(History &h, const Reading *r)
 {
-    h.co2[h.head] = r ? r->co2 : CO2_MISSING;
-    h.temp20[h.head] = r ? r->temp20 : 0;
-    h.hum[h.head] = r ? r->humidity : 0;
-    h.head = (h.head + 1) % HIST_BINS;
-    if (h.count < HIST_BINS) h.count++;
+    if (r) hist_put(h, r->co2, r->temp20, r->humidity);
+    else hist_put(h, CO2_MISSING, 0, 0);
 }
 
 // Overwrite the newest sample with a fresher reading.

@@ -1,8 +1,9 @@
 #pragma once
 
-// One sample is stored per wake-up. 300 s x 576 bins = 48 hours.
+// One sample is stored per wake-up, and HIST_DAYS of them are kept.
 #define BIN_SECONDS 300
-#define HIST_BINS 576
+#define HIST_DAYS 14
+#define HIST_BINS (HIST_DAYS * (86400 / BIN_SECONDS))
 
 // How long to listen for an Aranet4 broadcast each wake-up before giving up.
 #define SCAN_TIMEOUT_MS 30000

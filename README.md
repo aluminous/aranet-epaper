@@ -10,7 +10,7 @@ switched on so that it broadcasts its measurements over Bluetooth.
 ## What it does
 
 - Wakes from deep sleep every 5 minutes, listens for the sensor's broadcast,
-  stores one sample (kept in flash, 48 h) and redraws without flashing the
+  stores one sample (kept in flash, 14 days) and redraws without flashing the
   screen. A full refresh runs once an hour.
 - On external power it also refreshes each time the sensor has a new reading.
 - Marks the highest and lowest value in view, and in views of 24 h or less
