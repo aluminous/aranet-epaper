@@ -2,7 +2,7 @@
 
 // One sample is stored per wake-up, and HIST_DAYS of them are kept.
 #define BIN_SECONDS 300
-#define HIST_DAYS 14
+#define HIST_DAYS 16  // the widest view (2 days) plus USUAL_DAYS before it
 #define HIST_BINS (HIST_DAYS * (86400 / BIN_SECONDS))
 
 // How long to listen for an Aranet4 broadcast each wake-up before giving up.
@@ -14,6 +14,13 @@
 
 // 0 = Celsius, 1 = Fahrenheit
 #define USE_FAHRENHEIT 0
+
+// The "usual range" shadow: the average, plus and minus USUAL_SDS standard
+// deviations, of the readings around the same time of day on the days before.
+#define USUAL_DAYS 14           // how many earlier days to use, as far as there is data
+#define USUAL_MIN_DAYS 3        // draw nothing with fewer days than this
+#define USUAL_SDS 1
+#define USUAL_AROUND_MINUTES 30 // "around the same time": this much either side
 
 // The screen normally updates without flashing; ghosting builds up, so this
 // often it does a full flashing refresh instead. 0 = always full.

@@ -2,14 +2,23 @@
 #include <stdint.h>
 #include "history.h"
 
+// What is drawn in grey behind the data. The values are stored in flash.
+enum { SHADOW_OFF, SHADOW_DAY, SHADOW_USUAL };
+
+enum { HUMIDITY_RELATIVE, HUMIDITY_ABSOLUTE, HUMIDITY_DEW_POINT };
+
+// The usual-range band is a filled area, so it needs a lighter grey than a line.
+static inline uint8_t band_grey(uint8_t level) { return (uint8_t)((level + 2 > 14 ? 14 : level + 2) << 4); }
+
 struct Status {
     bool    have_reading;   // this wake-up heard the sensor
     uint8_t sensor_battery; // % from the last broadcast heard
     int     misses;         // consecutive wake-ups without a broadcast
     float   display_volts;  // the display's own battery
     uint16_t view_bins;     // how many of the newest samples to plot
-    bool    trace_on;       // draw the previous day in grey (views up to 24 h)
-    uint8_t trace_level;    // its grey, 0 black .. 14 lightest
+    uint8_t shadow;         // SHADOW_...; the previous day only in views up to 24 h
+    uint8_t shadow_level;   // its grey, 0 black .. 14 lightest
+    uint8_t humidity;       // HUMIDITY_..., how to show it, indoor and outdoor
     int16_t clock_min;      // local time, minutes after midnight; -1 = unknown
     bool    out_valid;      // outdoor values from the weather service
     int16_t out_temp10;     // degrees C x 10

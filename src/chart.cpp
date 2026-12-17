@@ -22,7 +22,7 @@ static const int FOOTER_BASELINE = 522;
 
 // Framebuffer grey values: 0x00 black .. 0xF0 white.
 static const uint8_t GRID = 0x70;
-static uint8_t shadow_grey;  // previous day's trace, from the settings
+static uint8_t shadow_grey;  // from the settings
 
 static uint8_t *fb;
 
@@ -165,7 +165,23 @@ static void draw_battery(int x, int y, int pct)
     if (pct > 0) fill_rect(x + 4, y + 4, 1 + (w - 9) * pct / 100, h - 8, BLACK);
 }
 
-enum Series { CO2, TEMP, HUM };
+enum Series { CO2, TEMP, HUM, ABS_HUM, DEW };
+
+static float shown_temp(float c) { return USE_FAHRENHEIT ? c * 9 / 5 + 32 : c; }
+
+// Water vapour in g/m3 from temperature (C) and relative humidity (%):
+// Magnus formula for the saturation pressure, then the ideal gas law.
+static float absolute_humidity(float c, float rh)
+{
+    return 2.1674f * rh * 6.112f * expf(17.62f * c / (243.12f + c)) / (273.15f + c);
+}
+
+// Dew point in C: the Magnus formula the other way round.
+static float dew_point(float c, float rh)
+{
+    float g = logf((rh < 1 ? 1 : rh) / 100) + 17.62f * c / (243.12f + c);
+    return 243.12f * g / (17.62f - g);
+}
 
 static float value_at(const History &h, int i, Series s)
 {
@@ -174,10 +190,51 @@ static float value_at(const History &h, int i, Series s)
     switch (s) {
     case CO2: return h.co2[k];
     case HUM: return h.hum[k];
-    default: {
-        float c = h.temp20[k] / 20.0f;
-        return USE_FAHRENHEIT ? c * 9 / 5 + 32 : c;
+    case ABS_HUM: return absolute_humidity(h.temp20[k] / 20.0f, h.hum[k]);
+    case DEW: return shown_temp(dew_point(h.temp20[k] / 20.0f, h.hum[k]));
+    default: return shown_temp(h.temp20[k] / 20.0f);
     }
+}
+
+// The usual range at each sample's time of day, from the USUAL_DAYS before it.
+// Samples sit on a clock-aligned grid, so "a day earlier" is a fixed distance.
+static const int DAY_BINS = 24 * 3600 / BIN_SECONDS;
+static const int BAND_MAX = 2 * DAY_BINS;  // the widest view
+static float band_lo[BAND_MAX], band_hi[BAND_MAX];  // NAN where there are too few days
+
+static void usual_range(const History &h, Series s, int first)
+{
+    const int around = USUAL_AROUND_MINUTES * 60 / BIN_SECONDS;
+    int n[USUAL_DAYS + 1] = {};  // per earlier day, so that days with data can be counted
+    double sum = 0, sum2 = 0;
+    auto add = [&](int d, int i, int sign) {
+        if (i < 0) return;
+        float v = value_at(h, i, s);
+        if (isnan(v)) return;
+        n[d] += sign;
+        sum += sign * (double)v;
+        sum2 += sign * (double)v * v;
+    };
+    for (int i = first; i < h.count; i++) {
+        int total = 0, days = 0;
+        for (int d = 1; d <= USUAL_DAYS; d++) {
+            const int c = i - d * DAY_BINS;
+            if (i == first) {
+                for (int k = c - around; k <= c + around; k++) add(d, k, 1);
+            } else {  // slide the window along by one
+                add(d, c + around, 1);
+                add(d, c - around - 1, -1);
+            }
+            total += n[d];
+            days += n[d] > 0;
+        }
+        float &lo = band_lo[i - first], &hi = band_hi[i - first];
+        lo = hi = NAN;
+        if (days < USUAL_MIN_DAYS) continue;
+        double mean = sum / total, var = sum2 / total - mean * mean;
+        double dev = USUAL_SDS * sqrt(var > 0 ? var : 0);
+        lo = mean - dev;
+        hi = mean + dev;
     }
 }
 
@@ -215,7 +272,8 @@ static void draw_panel(const History &h, const PanelSpec &p, int top, int view, 
     // In views of 24 h or less, the same hours of the day before are drawn
     // behind in grey.
     const int day = 24 * 3600 / BIN_SECONDS;
-    const bool shadow = st.trace_on && view <= day && view + day <= HIST_BINS && h.count > day;
+    const bool shadow = st.shadow == SHADOW_DAY && view <= day && view + day <= HIST_BINS && h.count > day;
+    const bool band = st.shadow == SHADOW_USUAL && view <= BAND_MAX;
     const int shadow_end = h.count - day;
     const int shadow_first = shadow_end > view ? shadow_end - view : 0;
 
@@ -236,6 +294,14 @@ static void draw_panel(const History &h, const PanelSpec &p, int top, int view, 
             if (v < mn) mn = v;
             if (v > mx) mx = v;
         }
+    if (band) {
+        usual_range(h, p.series, first);
+        for (int i = 0; i < h.count - first; i++) {
+            if (isnan(band_lo[i])) continue;
+            if (band_lo[i] < mn) mn = band_lo[i];
+            if (band_hi[i] > mx) mx = band_hi[i];
+        }
+    }
     if (isnan(latest)) { mn = p.empty_lo; mx = p.empty_hi; }
 
     float lo, hi, step;
@@ -257,9 +323,10 @@ static void draw_panel(const History &h, const PanelSpec &p, int top, int view, 
         if (p.series == CO2) {
             snprintf(buf, sizeof buf, "PM2.5 %u   PM10 %u", st.out_pm25, st.out_pm10);
             text(&Roboto12, buf, 12, by, 0);
-        } else if (p.series == TEMP) {
+        } else if (p.series == TEMP || p.series == DEW) {
             float t = st.out_temp10 / 10.0f;
-            snprintf(buf, sizeof buf, "Outside %.1f", USE_FAHRENHEIT ? t * 9 / 5 + 32 : t);
+            if (p.series == DEW) t = dew_point(t, st.out_hum);
+            snprintf(buf, sizeof buf, "Outside %.1f", shown_temp(t));
             int x = 12 + text_width(&Roboto12, buf) + 6;
             text(&Roboto12, buf, 12, by, 0);
             for (int a = 0; a < 32; a++) {  // degree ring; this font has no such glyph
@@ -269,8 +336,24 @@ static void draw_panel(const History &h, const PanelSpec &p, int top, int view, 
             }
             text(&Roboto12, USE_FAHRENHEIT ? "F" : "C", x + 6, by, 0);
         } else {
-            snprintf(buf, sizeof buf, "Outside %u%%", st.out_hum);
+            if (p.series == ABS_HUM) snprintf(buf, sizeof buf, "Outside %.1f", absolute_humidity(st.out_temp10 / 10.0f, st.out_hum));
+            else snprintf(buf, sizeof buf, "Outside %u%%", st.out_hum);
             text(&Roboto12, buf, 12, by, 0);
+        }
+    }
+
+    // Usual range, shaded, under everything else. Each sample fills the
+    // columns from the previous one's up to its own.
+    if (band) {
+        int prev_x = -1;
+        for (int i = 0; i < h.count - first; i++) {
+            if (isnan(band_lo[i])) { prev_x = -1; continue; }
+            const int x = PLOT_X0 + (view - h.count + first + i) * PLOT_W / (view - 1);
+            const float a = band_lo[i] < lo ? lo : band_lo[i], b = band_hi[i] > hi ? hi : band_hi[i];
+            const int ya = y1 - (int)lroundf((a - lo) / (hi - lo) * PLOT_H);
+            const int yb = y1 - (int)lroundf((b - lo) / (hi - lo) * PLOT_H);
+            for (int c = prev_x < 0 ? x : prev_x + 1; c <= x; c++) vline(c, yb, ya, band_grey(st.shadow_level), 1);
+            prev_x = x;
         }
     }
 
@@ -339,7 +422,7 @@ static int lipo_percent(float v)
 void render_dashboard(uint8_t *framebuffer, const History &h, const Status &st)
 {
     fb = framebuffer;
-    shadow_grey = (uint8_t)((st.trace_level > 14 ? 14 : st.trace_level) << 4);
+    shadow_grey = (uint8_t)((st.shadow_level > 14 ? 14 : st.shadow_level) << 4);
     int view = st.view_bins;
     if (view < 2 || view > HIST_BINS) view = HIST_BINS;
     memset(fb, 0xFF, EPD_WIDTH * EPD_HEIGHT / 2);
@@ -352,8 +435,15 @@ void render_dashboard(uint8_t *framebuffer, const History &h, const Status &st)
         { TEMP, icon_thermometer, "Temp \xC2\xB0""C", "%.1f", 2, -40, 100, 18, 24 },
 #endif
         { HUM, icon_drop, "Humidity", "%.0f%%", 10, 0, 100, 30, 60 },
+        { ABS_HUM, icon_drop, "AH g/m\xC2\xB3", "%.1f", 2, 0, 100, 5, 15 },
+#if USE_FAHRENHEIT
+        { DEW, icon_drop, "Dew pt \xC2\xB0""F", "%.1f", 4, -112, 212, 40, 60 },
+#else
+        { DEW, icon_drop, "Dew pt \xC2\xB0""C", "%.1f", 2, -80, 100, 5, 15 },
+#endif
     };
-    for (int i = 0; i < 3; i++) draw_panel(h, panels[i], PANEL_TOP + i * PANEL_PITCH, view, st);
+    for (int i = 0; i < 3; i++)
+        draw_panel(h, panels[i == 2 ? 2 + st.humidity % 3 : i], PANEL_TOP + i * PANEL_PITCH, view, st);
 
     // Time axis under the last panel
     const float hours = view * BIN_SECONDS / 3600.0f;

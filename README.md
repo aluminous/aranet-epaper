@@ -10,11 +10,15 @@ switched on so that it broadcasts its measurements over Bluetooth.
 ## What it does
 
 - Wakes from deep sleep every 5 minutes, listens for the sensor's broadcast,
-  stores one sample (kept in flash, 14 days) and redraws without flashing the
+  stores one sample (kept in flash, 16 days) and redraws without flashing the
   screen. A full refresh runs once an hour.
 - On external power it also refreshes each time the sensor has a new reading.
-- Marks the highest and lowest value in view, and in views of 24 h or less
-  draws the same hours of the previous day in grey.
+- Marks the highest and lowest value in view.
+- Draws a grey "shadow" behind the data, chosen in the menu: the same hours of
+  the previous day (in views of 24 h or less), the usual range for the time of
+  day (average ± one standard deviation over up to 14 earlier days), or nothing.
+- Shows humidity as relative (%), absolute (g/m³, "AH") or dew point, indoors
+  and out.
 - Shows the sensor's and the board's battery level.
 - Optional Wi-Fi (joined with WPS): clock sync, and outdoor temperature,
   humidity and PM2.5/PM10 from [Open-Meteo](https://open-meteo.com).
@@ -28,7 +32,7 @@ switched on so that it broadcasts its measurements over Bluetooth.
 
 Holding either button in the menu returns to the chart.
 
-Menu: previous-day trace on/off and its grey level, Wi-Fi (WPS), outdoor
+Menu: shadow type and its grey level, humidity type, Wi-Fi (WPS), outdoor
 weather mode and interval, connection info, build info.
 
 ## Build and flash

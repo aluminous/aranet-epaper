@@ -16,6 +16,10 @@ bool store_load(const char *dir, History &h);
 // Add a sample (nullptr = gap) to h and to flash.
 bool store_append(History &h, const Reading *r);
 
+// Leave n gaps, for time that passed without samples. They reach flash with
+// the next store_append.
+void store_skip(History &h, uint32_t n);
+
 // Overwrite the newest sample in h and on flash.
 bool store_replace_last(History &h, const Reading &r);
 

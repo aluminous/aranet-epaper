@@ -75,9 +75,20 @@ int main(int argc, char **argv)
     assert(store_replace_last(h, r));
     reload_matches(h, n);
 
+    // Skipped time: within a file, across files, and up to a file's first slot.
+    for (uint32_t gap : { 1u, 5u, (uint32_t)SEG, 2u * SEG + 40, SEG - (n + 2 * SEG + 46 + SEG + 4) % SEG }) {
+        store_skip(h, gap);
+        n += gap;
+        add(n + 1);
+    }
+
     // Past the retention limit: old files go, the newest HIST_BINS remain.
     add(HIST_BINS - 1); add(HIST_BINS); add(HIST_BINS + 1); add(HIST_BINS + 3 * SEG + 17);
     assert(h.count == HIST_BINS);
+    assert(files() <= HIST_DAYS + 1);
+    store_skip(h, HIST_BINS - 10);  // off for a long time: old files still go
+    n += HIST_BINS - 10;
+    add(n + 1);
     assert(files() <= HIST_DAYS + 1);
     printf("append/reload/prune ok, %d files for %u samples\n", files(), n);
 

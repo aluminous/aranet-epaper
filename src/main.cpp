@@ -35,13 +35,17 @@ static const char *HIST_DIR = "/littlefs/h";  // LittleFS is mounted at /littlef
 
 // Settings changed from the menu; kept in flash (NVS), cached across sleep.
 struct Config {
-    uint8_t trace_on;
-    uint8_t trace_level;  // grey of the previous-day trace, 0 black .. 14
+    uint8_t shadow;        // SHADOW_OFF, SHADOW_DAY, SHADOW_USUAL
+    uint8_t shadow_level;  // its grey, 0 black .. 14
+    uint8_t humidity;      // HUMIDITY_RELATIVE, HUMIDITY_ABSOLUTE, HUMIDITY_DEW_POINT
     char    ssid[33];
     char    pass[65];
     uint8_t weather_mode;     // WX_OFF, WX_ON, WX_POWERED
     uint8_t weather_minutes;  // 30, 60 or 120
 };
+static const char *SHADOW_NAMES[] = { "off", "-24h", "usual range for the time of day" };
+static const char *HUMIDITY_NAMES[] = { "relative (%)", "absolute (g/m\xC2\xB3)",
+                                        USE_FAHRENHEIT ? "dew point (\xC2\xB0""F)" : "dew point (\xC2\xB0""C)" };
 enum { WX_OFF, WX_ON, WX_POWERED };
 static const char *WX_NAMES[] = { "off", "on", "only on external power" };
 
@@ -59,6 +63,9 @@ RTC_DATA_ATTR static int64_t rtc_next_sample_us = 0;
 RTC_DATA_ATTR static int64_t rtc_next_refresh_us = 0;
 RTC_DATA_ATTR static Config cfg;
 RTC_DATA_ATTR static bool rtc_cfg_loaded = false;
+// Sample number N belongs to clock interval N + hist_base (each BIN_SECONDS
+// long, counted from 1970). -1 = not known yet. Also kept in flash.
+RTC_DATA_ATTR static int32_t rtc_hist_base = -1;
 // Wi-Fi extras
 RTC_DATA_ATTR static bool rtc_time_valid = false;     // the clock shows real time
 RTC_DATA_ATTR static int64_t rtc_time_synced_us = 0;  // last network sync, 0 = never
@@ -109,16 +116,18 @@ static void config_load()
 {
     if (rtc_cfg_loaded) return;
     memset(&cfg, 0, sizeof cfg);
-    cfg.trace_on = 1;
-    cfg.trace_level = 10;
+    cfg.shadow = SHADOW_DAY;
+    cfg.shadow_level = 10;
     cfg.weather_mode = WX_ON;
     cfg.weather_minutes = WEATHER_MINUTES;
     Preferences p;
     if (p.begin("aranet", true)) {
-        cfg.trace_on = p.getUChar("trace_on", 1);
-        cfg.trace_level = p.getUChar("trace_lvl", 10);
+        cfg.shadow = p.getUChar("trace_on", SHADOW_DAY) % 3;  // key from when this was on/off
+        cfg.shadow_level = p.getUChar("trace_lvl", 10);
+        cfg.humidity = p.getUChar("abs_hum", HUMIDITY_RELATIVE) % 3;  // key from when this was on/off
         p.getString("ssid", cfg.ssid, sizeof cfg.ssid);
         p.getString("pass", cfg.pass, sizeof cfg.pass);
+        rtc_hist_base = p.getInt("hist_base", -1);
         cfg.weather_mode = p.getUChar("wx_mode", WX_ON) % 3;
         cfg.weather_minutes = p.getUChar("wx_min", WEATHER_MINUTES);
         p.end();
@@ -130,8 +139,9 @@ static void config_save()
 {
     Preferences p;
     if (!p.begin("aranet", false)) return;
-    p.putUChar("trace_on", cfg.trace_on);
-    p.putUChar("trace_lvl", cfg.trace_level);
+    p.putUChar("trace_on", cfg.shadow);
+    p.putUChar("abs_hum", cfg.humidity);
+    p.putUChar("trace_lvl", cfg.shadow_level);
     p.putString("ssid", cfg.ssid);
     p.putString("pass", cfg.pass);
     p.putUChar("wx_mode", cfg.weather_mode);
@@ -152,22 +162,50 @@ static void history_load()
     if (!store_load(HIST_DIR, hist)) Serial.println("History folder unusable");
 }
 
-// When the next sample is due: BIN_SECONDS after this wake-up began. When the
-// sensor's interval divides BIN_SECONDS evenly, it is nudged so wake-ups land
-// a few seconds after a fresh measurement; otherwise that is impossible
-// without stretching the bins, so a reading may be up to one interval old.
+// The clock interval this wake-up belongs to: the one starting nearest to it,
+// as the sleep timer may fire a little early or late.
+static int32_t clock_bin() { return (int32_t)((woke_us / SEC + BIN_SECONDS / 2) / BIN_SECONDS); }
+
+// Store a sample (nullptr = nothing heard) in the slot for the current time,
+// so that samples a day apart really are: time spent switched off becomes a
+// gap, and a restart within an interval does not add an extra sample.
+static bool record_sample(const Reading *r)
+{
+    if (!rtc_time_valid) return store_append(hist, r);
+    const int64_t total = store_total(), slot = (int64_t)clock_bin() - rtc_hist_base;
+    if (rtc_hist_base < 0 || slot < total - 1 || slot - total > HIST_BINS) {
+        // First time with a real clock, or the clock was changed: carry on from here.
+        rtc_hist_base = clock_bin() - (int32_t)total;
+        Preferences p;
+        if (p.begin("aranet", false)) { p.putInt("hist_base", rtc_hist_base); p.end(); }
+        Serial.println("History lined up with the clock");
+    } else if (slot == total - 1 && total > 0) {
+        return !r || store_replace_last(hist, *r);
+    } else if (slot > total) {
+        Serial.printf("%d samples missed\n", (int)(slot - total));
+        store_skip(hist, slot - total);
+    }
+    return store_append(hist, r);
+}
+
+// When the next sample is due: at the start of the next clock interval, or
+// BIN_SECONDS after this wake-up if the time is not known. When the sensor's
+// interval divides BIN_SECONDS evenly, it is nudged so wake-ups land a few
+// seconds after a fresh measurement; otherwise that is impossible without
+// stretching the bins, so a reading may be up to one interval old.
 static int64_t next_sample_time(const Reading *r)
 {
-    int32_t s = BIN_SECONDS;
+    int64_t next = rtc_time_valid ? (int64_t)(clock_bin() + 1) * BIN_SECONDS * SEC : woke_us + BIN_SECONDS * SEC;
     if (r && r->interval > 0 && BIN_SECONDS % r->interval == 0) {
         // Age of the sensor's newest measurement at the planned wake-up.
         // (r->ago was true when the scan finished; close enough.)
-        int32_t age = (r->ago + BIN_SECONDS) % r->interval;
+        int32_t age = (r->ago + (next - woke_us) / SEC) % r->interval;
         int32_t shift = age - 5;
         if (shift > r->interval / 2) shift -= r->interval;
-        s -= shift;
+        const int32_t most = BIN_SECONDS * 2 / 5;  // stay clearly nearest to the same interval
+        next -= (shift > most ? most : shift) * SEC;
     }
-    return woke_us + (int64_t)s * 1000000LL;
+    return next;
 }
 
 // True when a USB host is sending start-of-frame packets (one per millisecond).
@@ -202,6 +240,40 @@ static bool display_alloc()
 static void strobe_pin_for_display() { gpio_set_direction(BTN_SELECT, GPIO_MODE_OUTPUT); }
 static void strobe_pin_for_button() { pinMode(BTN_SELECT, INPUT_PULLUP); }
 
+static void panel_power(bool on)
+{
+    if (on) {
+        if (!epd_ready) { epd_init(); epd_ready = true; }
+        strobe_pin_for_display();
+        epd_poweron();
+    } else {
+        epd_poweroff_all();
+        strobe_pin_for_button();
+    }
+}
+
+// Take the time from the battery-backed clock chip. The processor's own clock
+// is over 1 % off during sleep, so this runs with every screen update: the
+// chip's bus only has power while the panel does.
+static void read_clock_chip()
+{
+    int64_t utc, again;
+    // Read twice: a garbled time would put samples in the wrong place.
+    if (!rtc_chip_read(again) || !rtc_chip_read(utc) || utc - again < 0 || utc - again > 1) { Serial.println("Clock chip has no time"); return; }
+    int64_t off_ms = utc * 1000 - now_us() / 1000;
+    if (!rtc_time_valid) {
+        set_clock(utc * SEC);
+        rtc_time_valid = true;
+    } else if (off_ms > 600000 || off_ms < -600000) {
+        Serial.printf("Clock chip is %lld s off, ignored\n", off_ms / 1000);
+    } else if (off_ms > 1500 || off_ms < -1500) {
+        // Same clock, corrected: the schedule stays at its times of day.
+        struct timeval tv = { (time_t)utc, 0 };
+        settimeofday(&tv, NULL);
+        Serial.printf("Clock corrected by %.1f s\n", off_ms / 1000.0f);
+    }
+}
+
 // Put `next` on the panel. With full = false and a known panel image, only
 // the pixels that changed are driven, without flashing: the old value is
 // pushed back to white ("white ink"), then the new value is drawn, and only
@@ -222,9 +294,8 @@ static bool display(const uint8_t *next, bool full)
         if (y1 < 0) return false;
     }
 
-    if (!epd_ready) { epd_init(); epd_ready = true; }
-    strobe_pin_for_display();
-    epd_poweron();
+    panel_power(true);
+    read_clock_chip();
     if (y1 >= 0) {
         for (size_t i = (size_t)y0 * ROW_BYTES; i < (size_t)(y1 + 1) * ROW_BYTES; i++) {
             uint8_t o = panel[i], n = next[i];
@@ -243,8 +314,7 @@ static bool display(const uint8_t *next, bool full)
         epd_draw_grayscale_image(epd_full_screen(), scratch_a);
         rtc_last_full_us = now_us();
     }
-    epd_poweroff_all();
-    strobe_pin_for_button();
+    panel_power(false);
     memcpy(panel, next, FB_BYTES);
     panel_known = true;
     return true;
@@ -334,13 +404,13 @@ static void lightness_screen()
     const int n = sizeof levels;
     int sel = 0;
     for (int i = 0; i < n; i++)
-        if (levels[i] == cfg.trace_level) sel = i;
+        if (levels[i] == cfg.shadow_level) sel = i;
     for (;;) {
-        render_lightness(menu_fb, levels, n, sel, cfg.trace_level, HINT);
+        render_lightness(menu_fb, levels, n, sel, cfg.shadow_level, cfg.shadow == SHADOW_USUAL, HINT);
         display(menu_fb, false);
         int b = wait_button(30000);
         if (b == PRESS_NEXT) { sel = (sel + 1) % n; continue; }
-        if (b == PRESS_SELECT) { cfg.trace_level = levels[sel]; config_save(); }
+        if (b == PRESS_SELECT) { cfg.shadow_level = levels[sel]; config_save(); }
         return;
     }
 }
@@ -450,15 +520,16 @@ static void run_menu(float volts)
 
     int sel = 0;
     for (;;) {
-        static char item[5][72];
-        snprintf(item[0], sizeof item[0], "Previous-day trace: %s", cfg.trace_on ? "on" : "off");
-        snprintf(item[1], sizeof item[1], "Trace lightness: level %u", cfg.trace_level);
-        snprintf(item[2], sizeof item[2], "Wi-Fi: %s", cfg.ssid[0] ? cfg.ssid : "not set up");
-        snprintf(item[3], sizeof item[3], "Outdoor weather: %s", WX_NAMES[cfg.weather_mode]);
-        if (cfg.weather_minutes < 60) snprintf(item[4], sizeof item[4], "Weather interval: %u min", cfg.weather_minutes);
-        else snprintf(item[4], sizeof item[4], "Weather interval: %u h", cfg.weather_minutes / 60);
-        MenuScreen m = { "Menu", { "Back to chart", item[0], item[1], item[2], item[3], item[4], "Connection info",
-                                   "Build info" }, 8, sel, HINT };
+        static char item[6][72];
+        snprintf(item[0], sizeof item[0], "Shadow: %s", SHADOW_NAMES[cfg.shadow]);
+        snprintf(item[1], sizeof item[1], "Shadow lightness: level %u", cfg.shadow_level);
+        snprintf(item[2], sizeof item[2], "Humidity: %s", HUMIDITY_NAMES[cfg.humidity]);
+        snprintf(item[3], sizeof item[3], "Wi-Fi: %s", cfg.ssid[0] ? cfg.ssid : "not set up");
+        snprintf(item[4], sizeof item[4], "Outdoor weather: %s", WX_NAMES[cfg.weather_mode]);
+        if (cfg.weather_minutes < 60) snprintf(item[5], sizeof item[5], "Weather interval: %u min", cfg.weather_minutes);
+        else snprintf(item[5], sizeof item[5], "Weather interval: %u h", cfg.weather_minutes / 60);
+        MenuScreen m = { "Menu", { "Back to chart", item[0], item[1], item[2], item[3], item[4], item[5],
+                                   "Connection info", "Build info" }, 9, sel, HINT };
         render_menu(menu_fb, m);
         display(menu_fb, false);
 
@@ -466,20 +537,21 @@ static void run_menu(float volts)
         if (b == BTN_NONE) return;  // long press or left alone: back to the chart
         if (b == PRESS_NEXT) { sel = (sel + 1) % m.count; continue; }
         switch (sel) {
-        case 1: cfg.trace_on = !cfg.trace_on; config_save(); break;
+        case 1: cfg.shadow = (cfg.shadow + 1) % 3; config_save(); break;
         case 2: lightness_screen(); break;
-        case 3: wifi_screen(); break;
-        case 4:
+        case 3: cfg.humidity = (cfg.humidity + 1) % 3; config_save(); break;
+        case 4: wifi_screen(); break;
+        case 5:
             cfg.weather_mode = (cfg.weather_mode + 1) % 3;
             config_save();
             rtc_next_net_us = 0;  // apply right away
             break;
-        case 5:
+        case 6:
             cfg.weather_minutes = cfg.weather_minutes < 60 ? 60 : cfg.weather_minutes < 120 ? 120 : 30;
             config_save();
             break;
-        case 6: connection_info(); break;
-        case 7: build_info(volts); break;
+        case 7: connection_info(); break;
+        case 8: build_info(volts); break;
         default: return;
         }
         if (menu_exit) return;
@@ -508,14 +580,16 @@ static void network_update(bool powered)
     rtc_net_result = 1;
 
     if (sync) {
-        // The sync makes the clock jump; measure the jump against the uptime
-        // counter and move the stored times along with it.
+        // The first sync makes the clock jump; measure the jump against the
+        // uptime counter and move the stored times along with it.
         int64_t offset_before = now_us() - esp_timer_get_time();
         if (net_sync_time(8000)) {
-            shift_times((now_us() - esp_timer_get_time()) - offset_before);
+            if (!rtc_time_valid) shift_times((now_us() - esp_timer_get_time()) - offset_before);
             rtc_time_valid = true;
             rtc_time_synced_us = now_us();
-            rtc_chip_write(now_us() / SEC);
+            panel_power(true);
+            if (!rtc_chip_write(now_us() / SEC)) Serial.println("Clock chip not answering");
+            panel_power(false);
             rtc_next_sync_us = now_us() + (int64_t)TIME_SYNC_HOURS * 3600 * SEC;
             Serial.println("Clock synced");
         } else {
@@ -556,12 +630,12 @@ void setup()
 
     config_load();
     if (!rtc_time_valid) {  // after a reset: take the time from the clock chip, if it has it
-        int64_t utc;
-        if (rtc_chip_read(utc)) {
-            set_clock(utc * SEC);
-            rtc_time_valid = true;
-        }
+        panel_power(true);
+        read_clock_chip();
+        panel_power(false);
     }
+    if (esp_reset_reason() != ESP_RST_DEEPSLEEP)  // esp_reset_reason_t: 3 software, 4 crash, 5-7 watchdog, 9 brownout
+        Serial.printf("Started by a reset, reason %d\n", (int)esp_reset_reason());
     woke_us = now_us() - (int64_t)millis() * 1000;
 
     esp_sleep_wakeup_cause_t cause = esp_sleep_get_wakeup_cause();
@@ -595,7 +669,7 @@ void setup()
     //   SAMPLE  - a sample is due (or the screen is blank): listen, store, draw
     //   VIEW    - a button was used between samples: just redraw
     //   REFRESH - external power, between samples: listen, update newest point
-    bool due = !rtc_screen_valid || rtc_next_sample_us - now_us() <= 3 * SEC;
+    bool due = !rtc_screen_valid || rtc_next_sample_us - now_us() <= 10 * SEC;
     enum { SAMPLE, VIEW, REFRESH } mode = due ? SAMPLE : (zoom || from_menu) ? VIEW : REFRESH;
 
     Status st = rtc_shown_status;
@@ -623,7 +697,7 @@ void setup()
         if (mode == SAMPLE) {
             rtc_misses = ok ? 0 : rtc_misses + 1;
             rtc_next_sample_us = next_sample_time(ok ? &r : nullptr);
-            if (!store_append(hist, ok ? &r : nullptr)) Serial.println("History write failed");
+            if (!record_sample(ok ? &r : nullptr)) Serial.println("History write failed");
             st.have_reading = ok;
             st.misses = rtc_misses;
         } else if (ok) {
@@ -639,8 +713,9 @@ void setup()
     // skips them so that it stays quick.
     if (cfg.ssid[0] && !zoom) network_update(powered);
 
-    st.trace_on = cfg.trace_on;
-    st.trace_level = cfg.trace_level;
+    st.shadow = cfg.shadow;
+    st.humidity = cfg.humidity;
+    st.shadow_level = cfg.shadow_level;
     st.clock_min = -1;
     if (rtc_time_valid) {
         time_t now = (time_t)(now_us() / SEC);

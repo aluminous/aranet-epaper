@@ -12,6 +12,7 @@
 
 static char root[48];
 static uint32_t total;  // samples ever written; the newest is number total-1
+static bool prune_due;  // gaps were skipped, so a file boundary may have been too
 static uint8_t seg_buf[SEG_BINS * REC];
 
 static void seg_path(char *out, size_t n, uint32_t seg)
@@ -46,7 +47,13 @@ static bool write_records(uint32_t first, const uint8_t *data, uint32_t n)
     FILE *f = pos ? fopen(path, "r+b") : nullptr;
     if (!f) f = fopen(path, "wb");
     if (!f) return false;
-    bool ok = fseek(f, pos * REC, SEEK_SET) == 0 && fwrite(data, REC, n, f) == n;
+    // Samples skipped since the last write become zeros, which read as gaps.
+    static const uint8_t gap[REC] = {};
+    bool ok = fseek(f, 0, SEEK_END) == 0;
+    uint32_t have = ok ? ftell(f) / REC : 0;
+    ok = ok && fseek(f, (have < pos ? have : pos) * REC, SEEK_SET) == 0;
+    for (; ok && have < pos; have++) ok = fwrite(gap, REC, 1, f) == 1;
+    ok = ok && fwrite(data, REC, n, f) == n;
     return fclose(f) == 0 && ok;
 }
 
@@ -128,8 +135,16 @@ bool store_append(History &h, const Reading *r)
     if (!write_records(total, rec, 1)) return false;
     total++;
     // A new file was just started: drop the ones no longer needed.
-    if (total % SEG_BINS == 1 && total > HIST_BINS) prune((total - HIST_BINS) / SEG_BINS);
+    if ((prune_due || total % SEG_BINS == 1) && total > HIST_BINS) prune((total - HIST_BINS) / SEG_BINS);
+    prune_due = false;
     return true;
+}
+
+void store_skip(History &h, uint32_t n)
+{
+    for (uint32_t i = 0; i < n && i < HIST_BINS; i++) hist_append(h, nullptr);
+    total += n;
+    prune_due = true;
 }
 
 bool store_replace_last(History &h, const Reading &r)
