@@ -32,32 +32,38 @@ int main(int argc, char **argv)
     }
     int view_hours = argc > 2 ? atoi(argv[2]) : 48;
     Status st = { samples > 0, 87, samples > 0 ? 0 : 3, 3.9f, (uint16_t)(view_hours * 3600 / BIN_SECONDS),
-                  SHADOW_DAY, 10, HUMIDITY_RELATIVE, 14 * 60 + 5, true, 49, 75, 35, 36 };
+                  SHADOW_DAY, 10, 4, HUMIDITY_RELATIVE, 14 * 60 + 5, true, 49, 75, 35, 36 };
 
     for (int i = 4; i < argc; i++) {  // chart options
         if (!strcmp(argv[i], "usual")) st.shadow = SHADOW_USUAL;
         if (!strcmp(argv[i], "off")) st.shadow = SHADOW_OFF;
         if (!strcmp(argv[i], "abs")) st.humidity = HUMIDITY_ABSOLUTE;
         if (!strcmp(argv[i], "dew")) st.humidity = HUMIDITY_DEW_POINT;
+        if (!strncmp(argv[i], "w=", 2)) st.line_width2 = (uint8_t)lroundf(atof(argv[i] + 2) * 2);
     }
 
     static uint8_t fb[EPD_WIDTH * EPD_HEIGHT / 2];
     const char *screen = argc > 3 ? argv[3] : "chart";
-    const char *hint = "SENSOR_VN: next       STR_IO0: select       hold either: back to chart";
+    const char *hint = "Hold either button to go back to the chart";
     if (!strcmp(screen, "menu")) {
         MenuScreen m = { "Menu", { "Back to chart", "Shadow: usual range for the time of day", "Shadow lightness: level 10",
+                                   "Line thickness: 2 px",
                                    "Humidity: dew point (\xC2\xB0""C)",
                                    "Wi-Fi: HomeNetwork", "Outdoor weather: on", "Weather interval: 30 min",
-                                   "Connection info", "Build info" }, 9, 8, hint };
+                                   "Connection info", "Build info" }, 10, 9, hint, BUTTONS_MENU };
         render_menu(fb, m);
     } else if (!strcmp(screen, "light")) {
         const uint8_t levels[] = { 6, 7, 8, 9, 10, 11, 12 };
-        render_lightness(fb, levels, 7, 4, 10, st.shadow == SHADOW_USUAL, hint);
+        render_lightness(fb, levels, 7, 4, 10, st.shadow == SHADOW_USUAL, st.line_width2 / 2.0f, hint);
+    } else if (!strcmp(screen, "splash")) {
+        const char *lines[] = { "Aranet4 e-paper display", "Firmware built Dec 18 2026 10:12:00, ESP-IDF v4.4.7",
+                                "Started by: voltage dip (brownout, reason 9)" };
+        render_splash(fb, lines, 3);
     } else if (!strcmp(screen, "info")) {
         MenuScreen m = { "Connection info", { "Wi-Fi: HomeNetwork", "Last connection: ok, 192.168.0.23, -61 dBm",
                                               "Clock: 2026-12-13 14:05, synced 3 h ago", "Weather: updated 12 min ago",
                                               "Location: Songpa-gu, Seoul (Open-Meteo)", "Sensor: aa:bb:cc:dd:ee:ff" },
-                         6, -1, "Press a button to go back" };
+                         6, -1, hint, BUTTONS_BACK };
         render_menu(fb, m);
     } else {
         render_dashboard(fb, h, st);

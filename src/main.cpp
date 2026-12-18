@@ -37,6 +37,7 @@ static const char *HIST_DIR = "/littlefs/h";  // LittleFS is mounted at /littlef
 struct Config {
     uint8_t shadow;        // SHADOW_OFF, SHADOW_DAY, SHADOW_USUAL
     uint8_t shadow_level;  // its grey, 0 black .. 14
+    uint8_t line_width2;   // chart lines, in half pixels
     uint8_t humidity;      // HUMIDITY_RELATIVE, HUMIDITY_ABSOLUTE, HUMIDITY_DEW_POINT
     char    ssid[33];
     char    pass[65];
@@ -46,6 +47,8 @@ struct Config {
 static const char *SHADOW_NAMES[] = { "off", "-24h", "usual range for the time of day" };
 static const char *HUMIDITY_NAMES[] = { "relative (%)", "absolute (g/m\xC2\xB3)",
                                         USE_FAHRENHEIT ? "dew point (\xC2\xB0""F)" : "dew point (\xC2\xB0""C)" };
+// Chart line thickness choices, in half pixels: 1, 1.5, 2, 2.5, 3 and 4 px.
+static const uint8_t LINE_WIDTHS2[] = { 2, 3, 4, 5, 6, 8 };
 enum { WX_OFF, WX_ON, WX_POWERED };
 static const char *WX_NAMES[] = { "off", "on", "only on external power" };
 
@@ -80,8 +83,9 @@ static const uint16_t VIEW_HOURS[] = { 48, 24, 12, 6 };
 static const int VIEW_COUNT = sizeof VIEW_HOURS / sizeof VIEW_HOURS[0];
 static const gpio_num_t BTN_NEXT = (gpio_num_t)BUTTON_1;  // user button: menu / next
 static const gpio_num_t BTN_SELECT = GPIO_NUM_0;          // BOOT button: zoom / select
-static const char *HINT = "SENSOR_VN: next       STR_IO0: select       hold either: back to chart";
-static const char *HINT_PAGE = "Press a button to go back       hold: back to chart";
+// What the buttons do is shown next to them at the top edge; this goes at the bottom.
+static const char *HINT = "Hold either button to go back to the chart";
+static const char *HINT_PAGE = HINT;
 static const uint32_t LONG_PRESS_MS = 700;
 
 // Wall-clock microseconds; keeps counting through deep sleep.
@@ -118,12 +122,14 @@ static void config_load()
     memset(&cfg, 0, sizeof cfg);
     cfg.shadow = SHADOW_DAY;
     cfg.shadow_level = 10;
+    cfg.line_width2 = 4;
     cfg.weather_mode = WX_ON;
     cfg.weather_minutes = WEATHER_MINUTES;
     Preferences p;
     if (p.begin("aranet", true)) {
         cfg.shadow = p.getUChar("trace_on", SHADOW_DAY) % 3;  // key from when this was on/off
         cfg.shadow_level = p.getUChar("trace_lvl", 10);
+        cfg.line_width2 = p.getUChar("line_w2", 4);
         cfg.humidity = p.getUChar("abs_hum", HUMIDITY_RELATIVE) % 3;  // key from when this was on/off
         p.getString("ssid", cfg.ssid, sizeof cfg.ssid);
         p.getString("pass", cfg.pass, sizeof cfg.pass);
@@ -141,6 +147,7 @@ static void config_save()
     if (!p.begin("aranet", false)) return;
     p.putUChar("trace_on", cfg.shadow);
     p.putUChar("abs_hum", cfg.humidity);
+    p.putUChar("line_w2", cfg.line_width2);
     p.putUChar("trace_lvl", cfg.shadow_level);
     p.putString("ssid", cfg.ssid);
     p.putString("pass", cfg.pass);
@@ -383,7 +390,7 @@ static void ago(char *out, size_t n, int64_t then_us)
 
 static void show_page(const char *title, int count, const char *hint)
 {
-    MenuScreen m = { title, {}, count, -1, hint };
+    MenuScreen m = { title, {}, count, -1, hint, (uint8_t)(hint ? BUTTONS_BACK : BUTTONS_NONE) };
     for (int i = 0; i < count; i++) m.items[i] = lines[i];
     render_menu(menu_fb, m);
     display(menu_fb, false);
@@ -406,7 +413,7 @@ static void lightness_screen()
     for (int i = 0; i < n; i++)
         if (levels[i] == cfg.shadow_level) sel = i;
     for (;;) {
-        render_lightness(menu_fb, levels, n, sel, cfg.shadow_level, cfg.shadow == SHADOW_USUAL, HINT);
+        render_lightness(menu_fb, levels, n, sel, cfg.shadow_level, cfg.shadow == SHADOW_USUAL, cfg.line_width2 / 2.0f, HINT);
         display(menu_fb, false);
         int b = wait_button(30000);
         if (b == PRESS_NEXT) { sel = (sel + 1) % n; continue; }
@@ -447,7 +454,7 @@ static void wifi_screen()
     int sel = 0;
     for (;;) {
         snprintf(lines[0], sizeof lines[0], "Forget \"%s\"", cfg.ssid);
-        MenuScreen m = { "Wi-Fi", { "Back", "Connect to another network (WPS)", lines[0] }, 3, sel, HINT };
+        MenuScreen m = { "Wi-Fi", { "Back", "Connect to another network (WPS)", lines[0] }, 3, sel, HINT, BUTTONS_MENU };
         render_menu(menu_fb, m);
         display(menu_fb, false);
 
@@ -520,16 +527,17 @@ static void run_menu(float volts)
 
     int sel = 0;
     for (;;) {
-        static char item[6][72];
+        static char item[7][72];
         snprintf(item[0], sizeof item[0], "Shadow: %s", SHADOW_NAMES[cfg.shadow]);
         snprintf(item[1], sizeof item[1], "Shadow lightness: level %u", cfg.shadow_level);
         snprintf(item[2], sizeof item[2], "Humidity: %s", HUMIDITY_NAMES[cfg.humidity]);
+        snprintf(item[6], sizeof item[6], "Line thickness: %g px", cfg.line_width2 / 2.0);
         snprintf(item[3], sizeof item[3], "Wi-Fi: %s", cfg.ssid[0] ? cfg.ssid : "not set up");
         snprintf(item[4], sizeof item[4], "Outdoor weather: %s", WX_NAMES[cfg.weather_mode]);
         if (cfg.weather_minutes < 60) snprintf(item[5], sizeof item[5], "Weather interval: %u min", cfg.weather_minutes);
         else snprintf(item[5], sizeof item[5], "Weather interval: %u h", cfg.weather_minutes / 60);
-        MenuScreen m = { "Menu", { "Back to chart", item[0], item[1], item[2], item[3], item[4], item[5],
-                                   "Connection info", "Build info" }, 9, sel, HINT };
+        MenuScreen m = { "Menu", { "Back to chart", item[0], item[1], item[6], item[2], item[3], item[4],
+                                   item[5], "Connection info", "Build info" }, 10, sel, HINT, BUTTONS_MENU };
         render_menu(menu_fb, m);
         display(menu_fb, false);
 
@@ -539,19 +547,27 @@ static void run_menu(float volts)
         switch (sel) {
         case 1: cfg.shadow = (cfg.shadow + 1) % 3; config_save(); break;
         case 2: lightness_screen(); break;
-        case 3: cfg.humidity = (cfg.humidity + 1) % 3; config_save(); break;
-        case 4: wifi_screen(); break;
-        case 5:
+        case 3: {
+            const int n = sizeof LINE_WIDTHS2;
+            int k = 0;
+            while (k < n && LINE_WIDTHS2[k] != cfg.line_width2) k++;
+            cfg.line_width2 = LINE_WIDTHS2[(k + 1) % n];  // an unknown value starts over at the thinnest
+            config_save();
+            break;
+        }
+        case 4: cfg.humidity = (cfg.humidity + 1) % 3; config_save(); break;
+        case 5: wifi_screen(); break;
+        case 6:
             cfg.weather_mode = (cfg.weather_mode + 1) % 3;
             config_save();
             rtc_next_net_us = 0;  // apply right away
             break;
-        case 6:
+        case 7:
             cfg.weather_minutes = cfg.weather_minutes < 60 ? 60 : cfg.weather_minutes < 120 ? 120 : 30;
             config_save();
             break;
-        case 7: connection_info(); break;
-        case 8: build_info(volts); break;
+        case 8: connection_info(); break;
+        case 9: build_info(volts); break;
         default: return;
         }
         if (menu_exit) return;
@@ -614,6 +630,35 @@ static void network_update(bool powered)
     net_off();
 }
 
+static const char *reset_name(esp_reset_reason_t r)
+{
+    switch (r) {
+    case ESP_RST_POWERON:   return "power-on or reset button";
+    case ESP_RST_EXT:       return "external reset";
+    case ESP_RST_SW:        return "software restart";
+    case ESP_RST_PANIC:     return "crash";
+    case ESP_RST_INT_WDT:
+    case ESP_RST_TASK_WDT:
+    case ESP_RST_WDT:       return "watchdog";
+    case ESP_RST_BROWNOUT:  return "voltage dip (brownout)";
+    case ESP_RST_SDIO:      return "SDIO";
+    default:                return "unknown";
+    }
+}
+
+// Full-screen sunrise with build details, drawn before anything else after
+// a reset, so that resets can be told apart from ordinary wake-ups.
+static void show_splash(esp_reset_reason_t reset)
+{
+    if (!display_alloc()) return;
+    char l1[80], l2[80];
+    snprintf(l1, sizeof l1, "Firmware built %s %s, ESP-IDF %s", __DATE__, __TIME__, ESP.getSdkVersion());
+    snprintf(l2, sizeof l2, "Started by: %s, reason %d", reset_name(reset), (int)reset);
+    const char *lines[] = { "Aranet4 e-paper display", l1, l2 };
+    render_splash(scratch_b, lines, 3);
+    display(scratch_b, true);
+}
+
 void setup()
 {
     Serial.begin(115200);
@@ -628,14 +673,17 @@ void setup()
     setenv("TZ", TIMEZONE, 1);
     tzset();
 
+    const esp_reset_reason_t reset = esp_reset_reason();
+    const bool splash = reset != ESP_RST_DEEPSLEEP;
+    if (splash) show_splash(reset);  // first, so that a reset can be seen on the screen
+
     config_load();
     if (!rtc_time_valid) {  // after a reset: take the time from the clock chip, if it has it
         panel_power(true);
         read_clock_chip();
         panel_power(false);
     }
-    if (esp_reset_reason() != ESP_RST_DEEPSLEEP)  // esp_reset_reason_t: 3 software, 4 crash, 5-7 watchdog, 9 brownout
-        Serial.printf("Started by a reset, reason %d\n", (int)esp_reset_reason());
+    if (splash) Serial.printf("Started by a reset, reason %d\n", (int)reset);
     woke_us = now_us() - (int64_t)millis() * 1000;
 
     esp_sleep_wakeup_cause_t cause = esp_sleep_get_wakeup_cause();
@@ -716,6 +764,7 @@ void setup()
     st.shadow = cfg.shadow;
     st.humidity = cfg.humidity;
     st.shadow_level = cfg.shadow_level;
+    st.line_width2 = cfg.line_width2;
     st.clock_min = -1;
     if (rtc_time_valid) {
         time_t now = (time_t)(now_us() / SEC);
@@ -736,8 +785,8 @@ void setup()
         Serial.println("Framebuffer allocation failed (PSRAM?)");
     } else {
         render_dashboard(framebuffer, hist, st);
-        // Coming back from the menu, start from a clean full refresh.
-        if (!display(framebuffer, from_menu)) Serial.println("Nothing changed, screen left alone");
+        // Coming back from the menu or the splash screen, start from a clean full refresh.
+        if (!display(framebuffer, from_menu || splash)) Serial.println("Nothing changed, screen left alone");
         rtc_shown_status = st;
         rtc_screen_valid = true;
     }

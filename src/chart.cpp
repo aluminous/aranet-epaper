@@ -2,7 +2,11 @@
 
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#ifdef ESP_PLATFORM
+#include "esp_heap_caps.h"
+#endif
 
 #include "epd_driver.h"
 #include "gfx.h"
@@ -48,20 +52,68 @@ void vline(int x, int y0, int y1, uint8_t c, int dot_every)
         if (dot_every <= 1 || (y - y0) % dot_every == 0) px(x, y, c);
 }
 
-// 2 px wide line.
-void thick_line(int x0, int y0, int x1, int y1, uint8_t c)
+uint8_t pget(int x, int y)
 {
-    int dx = abs(x1 - x0), dy = -abs(y1 - y0);
-    int sx = x0 < x1 ? 1 : -1, sy = y0 < y1 ? 1 : -1;
-    int err = dx + dy;
-    for (;;) {
-        px(x0, y0, c); px(x0 + 1, y0, c);
-        px(x0, y0 + 1, c); px(x0 + 1, y0 + 1, c);
-        if (x0 == x1 && y0 == y1) break;
-        int e2 = 2 * err;
-        if (e2 >= dy) { err += dy; x0 += sx; }
-        if (e2 <= dx) { err += dx; y0 += sy; }
+    if (x < 0 || x >= EPD_WIDTH || y < 0 || y >= EPD_HEIGHT) return WHITE;
+    uint8_t b = fb[y * (EPD_WIDTH / 2) + x / 2];
+    return (x & 1) ? (b & 0xF0) : (uint8_t)(b << 4);
+}
+
+// Antialiased lines. aa_line() marks how much of each pixel a line covers,
+// keeping the largest cover where lines overlap, so the joints of a polyline
+// are not darker than its middle. aa_flush() then blends the colour in.
+static uint8_t *cover;  // one byte per screen pixel, 0..255
+static int cx0 = EPD_WIDTH, cy0 = EPD_HEIGHT, cx1 = -1, cy1 = -1;  // area marked so far
+
+void aa_line(float x0, float y0, float x1, float y1, float width)
+{
+    if (!cover) {
+#ifdef ESP_PLATFORM
+        cover = (uint8_t *)heap_caps_calloc(EPD_WIDTH * EPD_HEIGHT, 1, MALLOC_CAP_SPIRAM);
+#else
+        cover = (uint8_t *)calloc(EPD_WIDTH * EPD_HEIGHT, 1);
+#endif
+        if (!cover) return;
     }
+    const float r = width / 2;
+    int xa = (int)floorf(fminf(x0, x1) - r - 1), xb = (int)ceilf(fmaxf(x0, x1) + r + 1);
+    int ya = (int)floorf(fminf(y0, y1) - r - 1), yb = (int)ceilf(fmaxf(y0, y1) + r + 1);
+    if (xa < 0) xa = 0;
+    if (ya < 0) ya = 0;
+    if (xb >= EPD_WIDTH) xb = EPD_WIDTH - 1;
+    if (yb >= EPD_HEIGHT) yb = EPD_HEIGHT - 1;
+    if (xa > xb || ya > yb) return;
+    if (xa < cx0) cx0 = xa;
+    if (ya < cy0) cy0 = ya;
+    if (xb > cx1) cx1 = xb;
+    if (yb > cy1) cy1 = yb;
+    const float dx = x1 - x0, dy = y1 - y0, len2 = dx * dx + dy * dy;
+    for (int y = ya; y <= yb; y++)
+        for (int x = xa; x <= xb; x++) {
+            // Distance from the pixel's centre to the nearest point of the segment.
+            float t = len2 > 0 ? ((x - x0) * dx + (y - y0) * dy) / len2 : 0;
+            t = t < 0 ? 0 : t > 1 ? 1 : t;
+            const float ex = x - (x0 + t * dx), ey = y - (y0 + t * dy);
+            float c = r + 0.5f - sqrtf(ex * ex + ey * ey);
+            if (c <= 0) continue;
+            const uint8_t v = c >= 1 ? 255 : (uint8_t)(c * 255);
+            uint8_t &dst = cover[y * EPD_WIDTH + x];
+            if (v > dst) dst = v;
+        }
+}
+
+void aa_flush(uint8_t c)
+{
+    if (!cover) return;
+    for (int y = cy0; y <= cy1; y++)
+        for (int x = cx0; x <= cx1; x++) {
+            uint8_t &k = cover[y * EPD_WIDTH + x];
+            if (!k) continue;
+            const int cur = pget(x, y) >> 4, want = c >> 4;
+            px(x, y, (uint8_t)(((cur * 255 + (want - cur) * k + 127) / 255) << 4));
+            k = 0;
+        }
+    cx0 = EPD_WIDTH; cy0 = EPD_HEIGHT; cx1 = -1; cy1 = -1;
 }
 
 int text_width(const GFXfont *font, const char *s)
@@ -376,20 +428,22 @@ static void draw_panel(const History &h, const PanelSpec &p, int top, int view, 
     for (int pass = shadow ? 0 : 1; pass < 2; pass++) {
         const int from = pass ? first : shadow_first, to = pass ? h.count : shadow_end;
         const int shift = pass ? 0 : day;
+        const float width = st.line_width2 / 2.0f;
         bool have_prev = false;
-        int prev_x = 0, prev_y = 0;
+        float prev_x = 0, prev_y = 0;
         for (int i = from; i < to; i++) {
             float v = value_at(h, i, p.series);
             if (isnan(v)) { have_prev = false; continue; }
             if (v < lo) v = lo;
             if (v > hi) v = hi;
-            int x = PLOT_X0 + (view - h.count + i + shift) * PLOT_W / (view - 1);
-            int y = y1 - (int)lroundf((v - lo) / (hi - lo) * PLOT_H);
-            thick_line(have_prev ? prev_x : x, have_prev ? prev_y : y, x, y, pass ? BLACK : shadow_grey);
+            const float x = PLOT_X0 + (view - h.count + i + shift) * (float)PLOT_W / (view - 1);
+            const float y = y1 - (v - lo) / (hi - lo) * PLOT_H;
+            aa_line(have_prev ? prev_x : x, have_prev ? prev_y : y, x, y, width);
             prev_x = x; prev_y = y; have_prev = true;
-            if (pass && i == i_min) { min_x = x; min_y = y; }
-            if (pass && i == i_max) { max_x = x; max_y = y; }
+            if (pass && i == i_min) { min_x = (int)lroundf(x); min_y = (int)lroundf(y); }
+            if (pass && i == i_max) { max_x = (int)lroundf(x); max_y = (int)lroundf(y); }
         }
+        aa_flush(pass ? BLACK : shadow_grey);
     }
 
     // Highest and lowest value in the range shown
@@ -449,8 +503,10 @@ void render_dashboard(uint8_t *framebuffer, const History &h, const Status &st)
     const float hours = view * BIN_SECONDS / 3600.0f;
     for (int k = 0; k <= 4; k++) {
         char buf[12];
-        if (k == 4 && st.clock_min >= 0) snprintf(buf, sizeof buf, "%02d:%02d", st.clock_min / 60, st.clock_min % 60);
-        else if (k == 4) snprintf(buf, sizeof buf, "now");
+        if (st.clock_min >= 0) {  // clock times when the time is known
+            const int m = ((st.clock_min - (int)lroundf(hours * 60 * (4 - k) / 4)) % 1440 + 1440) % 1440;
+            snprintf(buf, sizeof buf, "%02d:%02d", m / 60, m % 60);
+        } else if (k == 4) snprintf(buf, sizeof buf, "now");
         else snprintf(buf, sizeof buf, "-%gh", hours * (4 - k) / 4);
         text(&Roboto12, buf, PLOT_X0 + PLOT_W * k / 4, FOOTER_BASELINE, k == 0 ? 0 : k == 4 ? 2 : 1);
     }

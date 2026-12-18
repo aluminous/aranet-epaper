@@ -18,6 +18,7 @@ struct Status {
     uint16_t view_bins;     // how many of the newest samples to plot
     uint8_t shadow;         // SHADOW_...; the previous day only in views up to 24 h
     uint8_t shadow_level;   // its grey, 0 black .. 14 lightest
+    uint8_t line_width2;    // chart line thickness in half pixels
     uint8_t humidity;       // HUMIDITY_..., how to show it, indoor and outdoor
     int16_t clock_min;      // local time, minutes after midnight; -1 = unknown
     bool    out_valid;      // outdoor values from the weather service

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Usage: tools/preview.sh [number-of-samples [view-hours [chart|menu|light|info [usual|off] [abs|dew]]]]   -> preview.png
+# Usage: tools/preview.sh [number-of-samples [view-hours [chart|menu|light|info|splash [usual|off] [abs|dew] [w=PIXELS]]]]   -> preview.png
 # Needs the display library fetched first (run `pio run` once).
 set -e
 cd "$(dirname "$0")/.."

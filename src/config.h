@@ -33,6 +33,12 @@
 #define POWERED_REFRESH 1
 #define POWERED_VOLTS 4.20f
 
+// Where the buttons sit along the top edge of the screen (pixels from the
+// left, screen the right way up), so the menu can point at them. From left to
+// right the board has SENSOR_VN (IO21), STR_IO0 (IO0) and the reset button.
+#define BUTTON_NEXT_X 611    // SENSOR_VN
+#define BUTTON_SELECT_X 687  // STR_IO0
+
 // --- Wi-Fi extras (only used once a network is set up from the menu) -------
 #define TIMEZONE "KST-9"                    // POSIX TZ string: Korea, UTC+9
 #define WEATHER_PLACE "Songpa-gu, Seoul"
